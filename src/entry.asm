@@ -346,11 +346,17 @@ try_write_phys8_safe ENDP
 ; -----------------------------------------------------------------------------
 ; UINT64 fx_hypercall(UINT64 cmd, UINT64 arg1, UINT64 arg2, UINT64 arg3,
 ;                     UINT64 *out_rbx, UINT64 *out_rcx, UINT64 *out_rdx)
+; Uses FRAME + .pushreg/.endprolog so Windows x64 SEH (__try/__except) unwinds
+; cleanly if VMMCALL raises #UD when Ring -1 hypervisor is inactive or locked.
 ; -----------------------------------------------------------------------------
-fx_hypercall PROC
+fx_hypercall PROC FRAME
     push rbx
+    .pushreg rbx
     push rsi
+    .pushreg rsi
     push rdi
+    .pushreg rdi
+    .endprolog
     mov eax, 46585250h            ; 'FXRP'
     db 0fh, 01h, 0d9h             ; vmmcall
     mov rsi, [rsp+64]
@@ -592,6 +598,93 @@ svm_enter PROC
     popfq
     ret
 svm_enter ENDP
+
+; -----------------------------------------------------------------------------
+; UINT64 cpu_read_dr(UINT32 idx) / void cpu_write_dr(UINT32 idx, UINT64 val)
+; Accesses hardware DR0..DR3, DR6, DR7 from Ring -1 (DR4/DR5 ignored to avoid #UD).
+; -----------------------------------------------------------------------------
+cpu_read_dr PROC
+    cmp ecx, 0
+    jne chk_rdr1
+    mov rax, dr0
+    ret
+chk_rdr1:
+    cmp ecx, 1
+    jne chk_rdr2
+    mov rax, dr1
+    ret
+chk_rdr2:
+    cmp ecx, 2
+    jne chk_rdr3
+    mov rax, dr2
+    ret
+chk_rdr3:
+    cmp ecx, 3
+    jne chk_rdr6
+    mov rax, dr3
+    ret
+chk_rdr6:
+    cmp ecx, 6
+    jne chk_rdr7
+    mov rax, dr6
+    ret
+chk_rdr7:
+    cmp ecx, 7
+    jne rdr_zero
+    mov rax, dr7
+    ret
+rdr_zero:
+    xor eax, eax
+    ret
+cpu_read_dr ENDP
+
+cpu_write_dr PROC
+    cmp ecx, 0
+    jne chk_wdr1
+    mov dr0, rdx
+    ret
+chk_wdr1:
+    cmp ecx, 1
+    jne chk_wdr2
+    mov dr1, rdx
+    ret
+chk_wdr2:
+    cmp ecx, 2
+    jne chk_wdr3
+    mov dr2, rdx
+    ret
+chk_wdr3:
+    cmp ecx, 3
+    jne chk_wdr6
+    mov dr3, rdx
+    ret
+chk_wdr6:
+    cmp ecx, 6
+    jne chk_wdr7
+    mov dr6, rdx
+    ret
+chk_wdr7:
+    cmp ecx, 7
+    jne wdr_done
+    mov dr7, rdx
+wdr_done:
+    ret
+cpu_write_dr ENDP
+
+cpu_pause PROC
+    pause
+    ret
+cpu_pause ENDP
+
+consume_pending_nmi PROC
+    pushfq
+    cli
+    db 0fh, 01h, 0dch             ; stgi (deliver & consume pending NMI via Host IDT vector 2)
+    nop
+    db 0fh, 01h, 0ddh             ; clgi
+    popfq
+    ret
+consume_pending_nmi ENDP
 
 __chkstk PROC
     ret

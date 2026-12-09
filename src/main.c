@@ -518,9 +518,282 @@ static void print_banner_and_menu(BOOLEAN ready) {
         L"  C         = Cycle Boot Preset Name\r\n"
         L"  R         = Go Resident & Stay in Menu\r\n"
         L"  T         = Run Isolated 3-Phase SVM + NPT Self-Test\r\n"
+        L"  V         = Run Resident Ring -1 v2.1 Upgrade Self-Test\r\n"
         L"  Q / Esc   = Exit to Firmware\r\n"
         L"READY FOR KEY\r\n");
     ui_draw_gop();
+}
+
+static BOOLEAN run_upgrade_selftest(EFI_BOOT_SERVICES *bs) {
+    UINT64 buf_pa = 0;
+    UINT8 *buf;
+    UINT32 i;
+    UINT64 dummy_rbx = 0, dummy_rcx = 0, dummy_rdx = 0;
+    volatile UINT32 watch_var = 0x11223344u;
+
+    if (!svm_is_resident()) {
+        out(L"[UPGRADE SKIP] Run R first to enter resident Ring -1 mode.\r\n");
+        return FALSE;
+    }
+
+    if (EFI_ERROR(bs->AllocatePages(AllocateAnyPages, EfiLoaderData, 2, &buf_pa)) || !buf_pa) {
+        out(L"[UPGRADE FAIL] AllocatePages failed.\r\n");
+        return FALSE;
+    }
+    buf = (UINT8 *)(UINTN)buf_pa;
+    memset(buf, 0xAA, 8192);
+
+    // 1. Spare page pool reuse (200x shadow/restore > 160 old cap)
+    for (i = 0; i < 200u; ++i) {
+        UINT64 sh_hpa = fx_hypercall(FX_CMD_NPT_SHADOW_4K, buf_pa, 0, 0, NULL, NULL, NULL);
+        if (!sh_hpa) {
+            out(L"[UPGRADE FAIL] NPT shadow failed at iteration.\r\n");
+            ((FX_FREE_PAGES)bs->FreePages)(buf_pa, 2);
+            return FALSE;
+        }
+        if (i == 0u) {
+            *(volatile UINT32 *)(UINTN)sh_hpa = 0xDEADC0DEu;
+            if (*(volatile UINT32 *)buf != 0xDEADC0DEu) {
+                out(L"[UPGRADE FAIL] NPT shadow visibility check failed.\r\n");
+                fx_hypercall(FX_CMD_NPT_RESTORE_4K, buf_pa, 0, 0, NULL, NULL, NULL);
+                ((FX_FREE_PAGES)bs->FreePages)(buf_pa, 2);
+                return FALSE;
+            }
+        }
+        if (!fx_hypercall(FX_CMD_NPT_RESTORE_4K, buf_pa, 0, 0, NULL, NULL, NULL)) {
+            out(L"[UPGRADE FAIL] NPT restore failed.\r\n");
+            ((FX_FREE_PAGES)bs->FreePages)(buf_pa, 2);
+            return FALSE;
+        }
+    }
+    out(L"[UPGRADE 1/5] NPT 200x shadow/restore pool reuse passed.\r\n");
+
+    // 2. Virtual memory engine: PTE query + cross-page VIRT_SCAN + VIRT_READ/WRITE
+    {
+        UINT64 pte = 0, pg_sz = 0, eff = 0;
+        UINT64 gpa = fx_hypercall(FX_CMD_VIRT_QUERY_PTE, (UINT64)(UINTN)buf, 0, 0, &pte, &pg_sz, &eff);
+        if (gpa == ~0ull || pg_sz == 0ull || !(eff & 1ull)) {
+            out(L"[UPGRADE FAIL] VIRT_QUERY_PTE failed.\r\n");
+            ((FX_FREE_PAGES)bs->FreePages)(buf_pa, 2);
+            return FALSE;
+        }
+
+        // Cross-page signature at offset 4092..4101
+        static const UINT8 sig[10]  = { 0x46, 0x58, 0x99, 0x13, 0x37, 0xCA, 0xFE, 0xBA, 0xBE, 0x21 };
+        static const UINT8 mask[10] = { 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+        UINT64 matches[4] = { 0 };
+        fx_virt_scan_req sreq;
+        fx_virt_rw_req rw;
+        UINT8 rw_in[64], rw_out[64];
+
+        memcpy(buf + 4092, sig, sizeof(sig));
+        buf[4094] = 0x77; // masked byte test
+
+        memset(&sreq, 0, sizeof(sreq));
+        sreq.target_cr3      = 0;
+        sreq.start_gva       = (UINT64)(UINTN)buf;
+        sreq.scan_len        = 8192ull;
+        sreq.out_matches_gva = (UINT64)(UINTN)matches;
+        sreq.pattern_len     = 10u;
+        sreq.max_matches     = 4u;
+        memcpy(sreq.pattern, sig, sizeof(sig));
+        memcpy(sreq.mask, mask, sizeof(mask));
+
+        if (fx_hypercall(FX_CMD_VIRT_SCAN, (UINT64)(UINTN)&sreq, 0, 0, &dummy_rbx, NULL, NULL) != 1ull ||
+            matches[0] != (UINT64)(UINTN)(buf + 4092)) {
+            out(L"[UPGRADE FAIL] VIRT_SCAN cross-page wildcard match failed.\r\n");
+            ((FX_FREE_PAGES)bs->FreePages)(buf_pa, 2);
+            return FALSE;
+        }
+
+        for (i = 0; i < 64u; ++i) rw_in[i] = (UINT8)(0x30u + i);
+        memset(rw_out, 0, sizeof(rw_out));
+        rw.target_cr3 = 0;
+        rw.target_gva = (UINT64)(UINTN)(buf + 4064);
+        rw.local_gva  = (UINT64)(UINTN)rw_in;
+        rw.size       = 64ull;
+        rw.flags      = 0;
+        if (fx_hypercall(FX_CMD_VIRT_WRITE, (UINT64)(UINTN)&rw, 0, 0, NULL, NULL, NULL) != 64ull) {
+            out(L"[UPGRADE FAIL] VIRT_WRITE failed.\r\n");
+            ((FX_FREE_PAGES)bs->FreePages)(buf_pa, 2);
+            return FALSE;
+        }
+        rw.local_gva = (UINT64)(UINTN)rw_out;
+        if (fx_hypercall(FX_CMD_VIRT_READ, (UINT64)(UINTN)&rw, 0, 0, NULL, NULL, NULL) != 64ull) {
+            out(L"[UPGRADE FAIL] VIRT_READ failed.\r\n");
+            ((FX_FREE_PAGES)bs->FreePages)(buf_pa, 2);
+            return FALSE;
+        }
+        for (i = 0; i < 64u; ++i) {
+            if (rw_out[i] != rw_in[i]) {
+                out(L"[UPGRADE FAIL] VIRT_READ/WRITE data mismatch.\r\n");
+                ((FX_FREE_PAGES)bs->FreePages)(buf_pa, 2);
+                return FALSE;
+            }
+        }
+    }
+    out(L"[UPGRADE 2/5] VIRT_QUERY_PTE + cross-page VIRT_SCAN/READ/WRITE passed.\r\n");
+
+    // 3. Hardware Breakpoint + DR virtualization
+    {
+        fx_bp_req bp;
+        fx_bp_event evs[4];
+        UINT64 virt_dr0;
+        memset(&bp, 0, sizeof(bp));
+        bp.slot       = 0u;
+        bp.type       = FX_BP_WRITE;
+        bp.size       = 4u;
+        bp.flags      = FX_BP_FLAG_ACTIVE;
+        bp.addr       = (UINT64)(UINTN)&watch_var;
+        bp.target_cr3 = 0ull;
+        if (!fx_hypercall(FX_CMD_BP_SET, (UINT64)(UINTN)&bp, 0, 0, NULL, NULL, NULL)) {
+            out(L"[UPGRADE FAIL] BP_SET failed.\r\n");
+            ((FX_FREE_PAGES)bs->FreePages)(buf_pa, 2);
+            return FALSE;
+        }
+        virt_dr0 = cpu_read_dr(0u);
+        if (virt_dr0 == (UINT64)(UINTN)&watch_var) {
+            out(L"[UPGRADE FAIL] DR0 virtualization leaked real breakpoint address.\r\n");
+            fx_hypercall(FX_CMD_BP_CLR, 0u, 0, 0, NULL, NULL, NULL);
+            ((FX_FREE_PAGES)bs->FreePages)(buf_pa, 2);
+            return FALSE;
+        }
+        watch_var = 0xCAFEBABEu;
+        memset(evs, 0, sizeof(evs));
+        if (fx_hypercall(FX_CMD_BP_POLL, (UINT64)(UINTN)evs, 4u, 0, &dummy_rbx, &dummy_rcx, &dummy_rdx) == 0u ||
+            evs[0].slot != 0u || evs[0].rip == 0ull) {
+            out(L"[UPGRADE FAIL] BP_POLL did not capture write breakpoint.\r\n");
+            fx_hypercall(FX_CMD_BP_CLR, 0u, 0, 0, NULL, NULL, NULL);
+            ((FX_FREE_PAGES)bs->FreePages)(buf_pa, 2);
+            return FALSE;
+        }
+        fx_hypercall(FX_CMD_BP_CLR, 0u, 0, 0, NULL, NULL, NULL);
+    }
+    out(L"[UPGRADE 3/5] Invisible DR0 write breakpoint + DR virtualization passed.\r\n");
+
+    // 4. CR3 watch logger
+    {
+        fx_cr3_entry cr3s[8];
+        UINT64 cur_cr3 = __readcr3();
+        fx_hypercall(FX_CMD_CR3_WATCH, 1ull, 0, 0, NULL, NULL, NULL);
+        __writecr3(cur_cr3);
+        memset(cr3s, 0, sizeof(cr3s));
+        if (fx_hypercall(FX_CMD_CR3_POLL, (UINT64)(UINTN)cr3s, 8u, 0, &dummy_rbx, NULL, NULL) == 0u ||
+            cr3s[0].cr3 == 0ull) {
+            out(L"[UPGRADE FAIL] CR3_WATCH/POLL captured zero entries.\r\n");
+            fx_hypercall(FX_CMD_CR3_WATCH, 0ull, 0, 0, NULL, NULL, NULL);
+            ((FX_FREE_PAGES)bs->FreePages)(buf_pa, 2);
+            return FALSE;
+        }
+        fx_hypercall(FX_CMD_CR3_WATCH, 0ull, 0, 0, NULL, NULL, NULL);
+    }
+    out(L"[UPGRADE 4/5] CR3 switch observer passed.\r\n");
+
+    // 5. Stealth flags: hide CPUID backdoor + hide HV RAM in NPT + TSC stealth
+    {
+        int r_f0[4] = {0}, r_1[4] = {0};
+        UINT64 hidden_pages = 0;
+        fx_hypercall(FX_CMD_SET_STEALTH_FLAGS, FX_STEALTH_ALL, 800ull, 0, &dummy_rbx, NULL, NULL);
+        __cpuid(r_f0, 0x400000F0);
+        __cpuid(r_1, 1);
+        fx_hypercall(FX_CMD_GET_STEALTH_FLAGS, 0, 0, 0, &dummy_rbx, &dummy_rcx, &hidden_pages);
+        if ((UINT32)r_f0[0] == FX_HV_MAGIC || ((UINT32)r_1[2] & (1u << 31)) != 0u || hidden_pages == 0ull) {
+            out(L"[UPGRADE FAIL] Stealth cloak verification failed.\r\n");
+            fx_hypercall(FX_CMD_SET_STEALTH_FLAGS, 0ull, 0ull, 0, NULL, NULL, NULL);
+            ((FX_FREE_PAGES)bs->FreePages)(buf_pa, 2);
+            return FALSE;
+        }
+        if (fx_hypercall(FX_CMD_PING, 0, 0, 0, NULL, NULL, NULL) != FX_HV_SIG) {
+            out(L"[UPGRADE FAIL] VMMCALL failed under stealth mode.\r\n");
+            fx_hypercall(FX_CMD_SET_STEALTH_FLAGS, 0ull, 0ull, 0, NULL, NULL, NULL);
+            ((FX_FREE_PAGES)bs->FreePages)(buf_pa, 2);
+            return FALSE;
+        }
+        fx_hypercall(FX_CMD_SET_STEALTH_FLAGS, 0ull, 0ull, 0, NULL, NULL, NULL);
+        __cpuid(r_f0, 0x400000F0);
+        if ((UINT32)r_f0[0] != FX_HV_MAGIC) {
+            out(L"[UPGRADE FAIL] CPUID backdoor did not restore after clearing stealth.\r\n");
+            ((FX_FREE_PAGES)bs->FreePages)(buf_pa, 2);
+            return FALSE;
+        }
+    }
+    out(L"[UPGRADE 5/5] Stealth cloak (CPUID + HV RAM hide + TSC) passed.\r\n");
+    out(L"[UPGRADE PASS] All Ring -1 v2.1 subsystems verified.\r\n");
+    ((FX_FREE_PAGES)bs->FreePages)(buf_pa, 2);
+    return TRUE;
+}
+
+static BOOLEAN run_smp_sipi_selftest(EFI_BOOT_SERVICES *bs) {
+    static const UINT8 stub16[] = {
+        0x66, 0xB8, 0xF0, 0x00, 0x00, 0x40,       // mov eax, 0x400000F0
+        0x0F, 0xA2,                               // cpuid
+        0x2E, 0x66, 0xA3, 0x00, 0x01,             // mov [cs:0x0100], eax
+        0x2E, 0xF0, 0xFF, 0x06, 0x04, 0x01,       // lock inc word [cs:0x0104]
+        0xFA,                                     // cli
+        0xF4,                                     // hlt
+        0xEB, 0xFD                                // jmp short $-2
+    };
+    UINT64 info = 0, total_cores = 1, vmrun_cores = 0;
+    UINT64 apic_msr = __readmsr(0x1Bu);
+    UINT64 apic_pa  = apic_msr & 0x000FFFFFFFFFF000ull;
+    volatile UINT32 *icr_lo = (volatile UINT32 *)(apic_pa + 0x300ull);
+    volatile UINT32 *out_magic = (volatile UINT32 *)0x8100ull;
+    volatile UINT16 *out_count = (volatile UINT16 *)0x8104ull;
+    UINT64 live_mask = 0, ap_booted = 0, expected_aps = 0;
+    UINT32 wait_ms;
+
+    if (!svm_is_resident()) {
+        out(L"[SMP SKIP] Enter resident mode (R) first.\r\n");
+        return FALSE;
+    }
+    fx_hypercall(FX_CMD_PING, 0, 0, 0, NULL, NULL, &info);
+    total_cores = info & 0xFFFFu;
+    vmrun_cores = (info >> 16) & 0xFFFFu;
+    if (total_cores <= 1u || vmrun_cores != total_cores) {
+        out(L"[SMP FAIL] Expected all cores in VMRUN: "); dec(vmrun_cores); out(L"/"); dec(total_cores); out(L"\r\n");
+        return FALSE;
+    }
+
+    memcpy((void *)0x8000ull, stub16, sizeof(stub16));
+    *out_magic = 0u;
+    *out_count = 0u;
+
+    // Broadcast INIT assert -> INIT deassert -> SIPI #1 (vec 0x08) -> SIPI #2 (vec 0x08)
+    *icr_lo = 0x000C4500u;
+    bs->Stall(10000);
+    *icr_lo = 0x000C8500u;
+    bs->Stall(2000);
+    *icr_lo = 0x000C4608u;
+    bs->Stall(10000);
+    *icr_lo = 0x000C4608u;
+
+    for (wait_ms = 0; wait_ms < 500u; ++wait_ms) {
+        if (*out_magic == FX_HV_MAGIC && *out_count == (UINT16)(total_cores - 1u)) break;
+        bs->Stall(1000);
+    }
+
+    fx_hypercall(FX_CMD_GET_CORE_STATUS, 0, 0, 0, &live_mask, &ap_booted, NULL);
+    expected_aps = ((1ull << (UINT32)total_cores) - 1ull) & ~1ull;
+
+    if (*out_magic != FX_HV_MAGIC || *out_count != (UINT16)(total_cores - 1u) ||
+        (ap_booted & expected_aps) != expected_aps) {
+        UINT64 dbg_pend = 0, dbg_watch = 0, dbg_apic = 0, dbg_vec1 = 0;
+        dbg_pend = fx_hypercall(FX_CMD_GET_CORE_STATUS, 1, 0, 0, &dbg_watch, &dbg_apic, &dbg_vec1);
+        out(L"[SMP FAIL] magic="); hex(*out_magic);
+        out(L" count="); dec(*out_count);
+        out(L"/"); dec(total_cores - 1u);
+        out(L" booted="); hex(ap_booted);
+        out(L" pend="); hex(dbg_pend);
+        out(L" watch="); dec(dbg_watch);
+        out(L" apic="); hex(dbg_apic);
+        out(L" vec1="); hex(dbg_vec1);
+        out(L" msr="); hex(apic_msr); out(L"\r\n");
+        return FALSE;
+    }
+    out(L"[SMP SIPI PASS] All "); dec(total_cores - 1u);
+    out(L" APs survived INIT-SIPI-SIPI in Ring -1 (magic="); hex(*out_magic);
+    out(L", booted="); hex(ap_booted); out(L").\r\n");
+    return TRUE;
 }
 
 static BOOLEAN str_eq_ascii(const char *a, const char *b) {
@@ -703,7 +976,21 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st) {
                 else
                     out(L"[SVM FAIL] Test did not pass. Photograph the diagnostics above.\r\n");
             }
-            out(L"T = repeat test   Q / Esc = return to firmware\r\nREADY FOR KEY\r\n");
+            out(L"T = repeat test   V = v2.1 upgrade test   Q / Esc = return to firmware\r\nREADY FOR KEY\r\n");
+            ui_draw_gop();
+            continue;
+        }
+
+        if (k == 'v' || k == 'V') {
+            run_upgrade_selftest(st->BootServices);
+            out(L"READY FOR KEY\r\n");
+            ui_draw_gop();
+            continue;
+        }
+
+        if (k == 'm' || k == 'M') {
+            run_smp_sipi_selftest(st->BootServices);
+            out(L"READY FOR KEY\r\n");
             ui_draw_gop();
         }
     }

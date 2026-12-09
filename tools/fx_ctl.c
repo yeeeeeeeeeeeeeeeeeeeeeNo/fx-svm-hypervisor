@@ -56,8 +56,37 @@ static void print_usage(void) {
     printf("  fx_ctl spoof-port <port_hex> <val_hex> Spoof hardware I/O port reads in Ring -1\n");
     printf("  fx_ctl kaslr                           Dump live guest CR3, LSTAR, KPCR, IDTR, SMBIOS & ACPI PAs\n");
     printf("  fx_ctl stealth <on|off>                Toggle hardware RDTSC #VMEXIT latency compensation\n");
+    printf("  fx_ctl stealth-cloak <on|off|mask> [oh] Set stealth flags (1=TSC 2=CPUID 4=UD 8=HVRAM)\n");
+    printf("  fx_ctl stealth-status                  Show active stealth flags, TSC overhead & hidden pages\n");
+    printf("  fx_ctl pte <gva_hex> [cr3_hex]         Query 4-level page table GPA, leaf PTE & effective prot\n");
+    printf("  fx_ctl vread <cr3_hex> <gva_hex> [len] Dump virtual memory across arbitrary CR3\n");
+    printf("  fx_ctl cr3-watch <on|off|poll>         Observe live hardware CR3 switches\n");
+    printf("  fx_ctl bp-poll | bp-clr [slot]         Poll or clear Ring -1 DR0..DR3 breakpoint hits\n");
+    printf("  fx_ctl auth-lock <hex_key>             Lock Ring -1 hypercalls behind auth key\n");
+    printf("  fx_ctl auth-unlock <hex_key>           Unlock Ring -1 hypercalls with auth key\n");
+    printf("  fx_ctl sync                            Sync VMCB/MSR/DR state across all logical CPU cores\n");
     printf("  fx_ctl fan <status|auto|full|off|1..7> Direct ThinkPad EC fan & thermal control\n");
     printf("  fx_ctl hwinfo                          Dump hidden Ryzen silicon & EC telemetry\n");
+}
+
+static uint32_t sync_all_cores(void) {
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    uint32_t synced = 0;
+    DWORD_PTR orig_mask = SetThreadAffinityMask(GetCurrentThread(), 1);
+    for (DWORD i = 0; i < si.dwNumberOfProcessors && i < 64; ++i) {
+        if (SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)1ull << i)) {
+            __try {
+                fx_hv_sync_core(NULL, NULL, NULL);
+                synced++;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                // Core not virtualized (e.g. AP reset by OS INIT-SIPI-SIPI)
+            }
+        }
+    }
+    if (orig_mask) SetThreadAffinityMask(GetCurrentThread(), orig_mask);
+    else           SetThreadAffinityMask(GetCurrentThread(), 1);
+    return synced;
 }
 
 // Discover AMD PSP / CCP (Vendor 0x1022, Class 0x1080) MMIO BAR2 over PCI config ports
@@ -103,7 +132,12 @@ int main(int argc, char **argv) {
 
     int r[4] = {0};
     __cpuid(r, 0x400000F0);
-    int hv_active = ((uint32_t)r[0] == FX_HV_MAGIC);
+    int hv_active = 0;
+    __try {
+        hv_active = fx_hv_is_active();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        hv_active = 0;
+    }
 
     printf("================================================================\n");
     printf(" FX.RIP Ring -1 Programmable Spoofing & Hardware SDK (fx_ctl)\n");
@@ -221,8 +255,128 @@ int main(int argc, char **argv) {
         if (_stricmp(cmd, "stealth") == 0 && argc >= 3) {
             int en = (_stricmp(argv[2], "on") == 0 || _stricmp(argv[2], "1") == 0);
             fx_hv_set_stealth_tsc(en);
-            printf("[RING -1] Hardware RDTSC Stealth Timing Compensation : %s\n",
-                   en ? "ENABLED" : "DISABLED");
+            uint32_t synced = sync_all_cores();
+            printf("[RING -1] Hardware RDTSC Stealth Timing Compensation : %s (%u cores synced)\n",
+                   en ? "ENABLED" : "DISABLED", synced);
+            return 0;
+        }
+
+        if (_stricmp(cmd, "stealth-cloak") == 0 && argc >= 3) {
+            uint32_t mask = 0;
+            uint64_t oh = (argc >= 4) ? strtoull(argv[3], NULL, 0) : 0ull;
+            if (_stricmp(argv[2], "on") == 0 || _stricmp(argv[2], "all") == 0) mask = FX_STEALTH_ALL;
+            else if (_stricmp(argv[2], "off") == 0) mask = 0u;
+            else mask = (uint32_t)strtoul(argv[2], NULL, 0);
+            uint64_t out_oh = 0;
+            uint32_t applied = fx_hv_set_stealth_flags(mask, oh, &out_oh);
+            uint32_t synced = sync_all_cores();
+            printf("[RING -1] Stealth Cloak Flags=0x%02X (TSC overhead=%llu cycles, %u cores synced)\n",
+                   applied, (unsigned long long)out_oh, synced);
+            return 0;
+        }
+
+        if (_stricmp(cmd, "stealth-status") == 0) {
+            uint64_t oh = 0, sgen = 0, hpages = 0;
+            uint32_t fl = fx_hv_get_stealth_flags(&oh, &sgen, &hpages);
+            printf("[STEALTH  ] Flags=0x%02X (TSC=%d CPUID=%d UD_VMMCALL=%d HIDE_HV_RAM=%d)\n",
+                   fl, (fl & FX_STEALTH_TSC) ? 1 : 0, (fl & FX_STEALTH_HIDE_CPUID) ? 1 : 0,
+                   (fl & FX_STEALTH_UD_BAD_VMMCALL) ? 1 : 0, (fl & FX_STEALTH_HIDE_HV_RAM) ? 1 : 0);
+            printf("[STEALTH  ] TSC Overhead=%llu | StateGen=%llu | Hidden HV Pages=%llu\n",
+                   (unsigned long long)oh, (unsigned long long)sgen, (unsigned long long)hpages);
+            return 0;
+        }
+
+        if (_stricmp(cmd, "pte") == 0 && argc >= 3) {
+            uint64_t gva = strtoull(argv[2], NULL, 0);
+            uint64_t cr3 = (argc >= 4) ? strtoull(argv[3], NULL, 0) : 0ull;
+            uint64_t pte = 0, pgsz = 0, eff = 0;
+            uint64_t gpa = fx_hv_virt_query_pte(cr3, (const void *)(uintptr_t)gva, &pte, &pgsz, &eff);
+            printf("[PTE      ] CR3=0x%012llX GVA=0x%016llX -> GPA=0x%012llX\n",
+                   (unsigned long long)cr3, (unsigned long long)gva, (unsigned long long)gpa);
+            printf("[PTE      ] LeafPTE=0x%016llX | PageSize=%llu | EffFlags=0x%016llX (P=%d W=%d U=%d NX=%d)\n",
+                   (unsigned long long)pte, (unsigned long long)pgsz, (unsigned long long)eff,
+                   (int)(eff & 1ull), (int)((eff >> 1) & 1ull), (int)((eff >> 2) & 1ull), (int)((eff >> 63) & 1ull));
+            return 0;
+        }
+
+        if (_stricmp(cmd, "vread") == 0 && argc >= 4) {
+            uint64_t cr3  = strtoull(argv[2], NULL, 0);
+            uint64_t gva  = strtoull(argv[3], NULL, 0);
+            uint64_t len  = (argc >= 5) ? strtoull(argv[4], NULL, 0) : 64ull;
+            if (len > 4096ull) len = 4096ull;
+            uint8_t buf[4096];
+            memset(buf, 0, sizeof(buf));
+            uint64_t got = fx_hv_virt_read(cr3, gva, buf, len);
+            printf("[VREAD    ] CR3=0x%012llX GVA=0x%016llX -> read %llu/%llu bytes:\n",
+                   (unsigned long long)cr3, (unsigned long long)gva, (unsigned long long)got, (unsigned long long)len);
+            for (uint64_t off = 0; off < got; off += 16ull) {
+                printf("  %016llX: ", (unsigned long long)(gva + off));
+                for (uint64_t j = 0; j < 16ull && (off + j) < got; ++j) {
+                    printf("%02X ", buf[off + j]);
+                }
+                printf("\n");
+            }
+            return 0;
+        }
+
+        if (_stricmp(cmd, "cr3-watch") == 0 && argc >= 3) {
+            if (_stricmp(argv[2], "poll") == 0) {
+                fx_cr3_entry entries[64];
+                uint64_t total_u = 0;
+                uint32_t n = fx_hv_cr3_poll(entries, 64u, &total_u);
+                printf("[CR3 LOG  ] %u entries (total unique=%llu):\n", n, (unsigned long long)total_u);
+                for (uint32_t i = 0; i < n; ++i) {
+                    printf("  [%02u] CR3=0x%012llX | LastRIP=0x%016llX | Seen=%llu | Core=%u\n",
+                           i, (unsigned long long)entries[i].cr3, (unsigned long long)entries[i].last_rip,
+                           (unsigned long long)entries[i].seen_count, entries[i].last_core);
+                }
+            } else {
+                int en = (_stricmp(argv[2], "on") == 0 || _stricmp(argv[2], "1") == 0);
+                fx_hv_cr3_watch(en);
+                uint32_t synced = sync_all_cores();
+                printf("[CR3 LOG  ] Watch %s (%u cores synced)\n", en ? "ENABLED" : "DISABLED", synced);
+            }
+            return 0;
+        }
+
+        if (_stricmp(cmd, "bp-poll") == 0) {
+            fx_bp_event evs[64];
+            uint64_t hits = 0, dropped = 0, mask = 0;
+            uint32_t n = fx_hv_bp_poll(evs, 64u, &hits, &dropped, &mask);
+            printf("[BP LOG   ] Popped=%u | TotalHits=%llu | Dropped=%llu | ActiveMask=0x%llX\n",
+                   n, (unsigned long long)hits, (unsigned long long)dropped, (unsigned long long)mask);
+            for (uint32_t i = 0; i < n; ++i) {
+                printf("  #%u slot=%u core=%u CR3=0x%012llX RIP=0x%016llX RAX=0x%016llX RCX=0x%016llX\n",
+                       evs[i].hit_seq, evs[i].slot, evs[i].core_id,
+                       (unsigned long long)evs[i].cr3, (unsigned long long)evs[i].rip,
+                       (unsigned long long)evs[i].rax, (unsigned long long)evs[i].rcx);
+            }
+            return 0;
+        }
+
+        if (_stricmp(cmd, "bp-clr") == 0) {
+            uint32_t slot = (argc >= 3) ? (uint32_t)strtoul(argv[2], NULL, 0) : 0xFFFFFFFFu;
+            uint32_t c = fx_hv_bp_clear(slot);
+            uint32_t synced = sync_all_cores();
+            printf("[BP CLR   ] Cleared %u slot(s) (%u cores synced)\n", c, synced);
+            return 0;
+        }
+
+        if (_stricmp(cmd, "auth-lock") == 0 && argc >= 3) {
+            uint64_t k = strtoull(argv[2], NULL, 0);
+            printf("[AUTH     ] Lock -> %s\n", fx_hv_auth_lock(k) ? "LOCKED" : "FAILED");
+            return 0;
+        }
+
+        if (_stricmp(cmd, "auth-unlock") == 0 && argc >= 3) {
+            uint64_t k = strtoull(argv[2], NULL, 0);
+            printf("[AUTH     ] Unlock -> %s\n", fx_hv_auth_unlock(k) ? "UNLOCKED" : "DENIED");
+            return 0;
+        }
+
+        if (_stricmp(cmd, "sync") == 0) {
+            uint32_t synced = sync_all_cores();
+            printf("[SYNC     ] Synchronized %u logical core(s)\n", synced);
             return 0;
         }
 
@@ -328,7 +482,7 @@ int main(int argc, char **argv) {
            (uint32_t)r[0], (unsigned long long)sig);
     printf("[TELEMETRY] Total #VMEXITs      : %llu (Spoofs served: %llu)\n",
            (unsigned long long)exits, (unsigned long long)spoofs);
-    printf("[RULES    ] Active CPUID Rules  : %llu / 64 | MSR Rules: %llu / 32 | NPT 4K Shadows: %llu / 32\n",
+    printf("[RULES    ] Active CPUID Rules  : %llu / 64 | MSR Rules: %llu / 32 | NPT 4K Shadows: %llu / 128\n",
            (unsigned long long)cpuid_rules, (unsigned long long)msr_rules, (unsigned long long)npt_shadows);
     printf("[CPUID    ] Live Core 0 Brand   : %s\n", core0_brand);
     print_usage();

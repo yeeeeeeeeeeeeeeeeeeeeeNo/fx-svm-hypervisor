@@ -13,7 +13,7 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
-def run_case(qemu, name, cpu, expected_pass, repeats):
+def run_case(qemu, name, cpu, expected_pass, repeats, smp=1):
     target = ROOT / "build" / name
     target.mkdir(parents=True, exist_ok=True)
     log = target / "console.log"
@@ -24,7 +24,7 @@ def run_case(qemu, name, cpu, expected_pass, repeats):
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     cmd = [str(qemu), "-machine", "q35", "-accel", "tcg", "-cpu", cpu,
-           "-smp", "1", "-m", "256", "-display", "none", "-nic", "none",
+           "-smp", str(smp), "-m", "256", "-display", "none", "-nic", "none",
            "-no-reboot", "-qmp", f"tcp:127.0.0.1:{port},server=on,wait=off",
            "-drive", f"if=pflash,format=raw,readonly=on,file={qemu.parent / 'share/edk2-x86_64-code.fd'}",
            "-drive", f"if=pflash,format=raw,file={vars_file}",
@@ -66,6 +66,8 @@ def run_case(qemu, name, cpu, expected_pass, repeats):
                 while time.monotonic() < deadline:
                     data = log.read_text(errors="replace")
                     if data.count(text) >= count:
+                        if text == "READY FOR KEY":
+                            time.sleep(0.5)
                         return data
                     if proc.poll() is not None:
                         raise RuntimeError("QEMU stopped unexpectedly")
@@ -98,7 +100,7 @@ def run_case(qemu, name, cpu, expected_pass, repeats):
                 key("r")
                 wait_text("READY FOR KEY", repeats + 2)
                 data = log.read_text(errors="replace")
-                for marker in ("[IDT PASS]", "[RESIDENT PASS]", "0x4658485632303030", "[SPOOF PASS]", "AMD Ryzen Threadripper PRO 9995WX 128-Core"):
+                for marker in ("[IDT PASS]", "[RESIDENT PASS]", "0x4658485632303030", "[SPOOF PASS]", "AMD Ryzen Threadripper PRO 9995WX 128-Core", f"VMRUN CPUs={smp}/{smp}"):
                     if marker not in data:
                         raise AssertionError(f"Missing resident spoof marker {marker!r}. See {log}")
                 # Verify pressing T while already resident prints [SKIP] and does NOT print a false [SVM PASS] or [RESTORED]
@@ -107,6 +109,19 @@ def run_case(qemu, name, cpu, expected_pass, repeats):
                 data = log.read_text(errors="replace")
                 if "[SKIP]" not in data or data.count("[SVM PASS]") != repeats or data.count("[RESTORED]") != repeats:
                     raise AssertionError(f"Post-resident T check failed: expected [SKIP] without extra PASS/RESTORED. See {log}")
+                # Verify v2.1 Ring -1 upgrades (NPT pool reuse, VIRT_SCAN/READ/WRITE, DR0 BP, CR3 watch, stealth cloak)
+                key("v")
+                wait_text("READY FOR KEY", repeats + 4)
+                data = log.read_text(errors="replace")
+                for marker in ("[UPGRADE 1/5]", "[UPGRADE 2/5]", "[UPGRADE 3/5]", "[UPGRADE 4/5]", "[UPGRADE 5/5]", "[UPGRADE PASS]"):
+                    if marker not in data:
+                        raise AssertionError(f"Missing upgrade marker {marker!r}. See {log}")
+                if smp > 1:
+                    key("m")
+                    wait_text("READY FOR KEY", repeats + 5)
+                    data = log.read_text(errors="replace")
+                    if "[SMP SIPI PASS]" not in data:
+                        raise AssertionError(f"SMP INIT-SIPI-SIPI check failed. See {log}")
             qmp("screendump", {"filename": str(target / "result.ppm")})
             key("q")
             wait_text("[EXIT] Returning to firmware")
@@ -129,8 +144,9 @@ def main():
         raise FileNotFoundError(qemu)
     subprocess.run([sys.executable, str(ROOT / "tools/make_esp.py"),
                     str(ROOT / "usb/EFI/BOOT/BOOTX64.EFI"), str(ROOT / "build/esp.img")], check=True)
-    run_case(qemu, "test-svm", "max", True, 3)
-    run_case(qemu, "test-no-svm", "qemu64,-svm", False, 1)
+    run_case(qemu, "test-svm", "max", True, 3, smp=1)
+    run_case(qemu, "test-svm-smp4", "max", True, 1, smp=4)
+    run_case(qemu, "test-no-svm", "qemu64,-svm", False, 1, smp=1)
     print("All emulation checks passed. Physical laptop is NOT validated.")
 
 if __name__ == "__main__":

@@ -745,9 +745,10 @@ static void execute_tier_3(void) {
     printf("   " C_CHROME_LO "[IOPM    ] Hardware Port 0x0080 Trap (Slot %llu)   -> " C_BOLD C_SPECULAR "0x%02X" C_RESET "\n",
            (unsigned long long)port_slot, port_val);
 
-    // 5. Hardware RDTSC / RDTSCP #VMEXIT Latency Stealth Compensation
-    fx_hv_set_stealth_tsc(1);
-    printf("   " C_CHROME_LO "[STEALTH ] Hardware RDTSC #VMEXIT Compensation  -> " C_BOLD C_SPECULAR "ACTIVE (Cycle-Compensated VMCB.TSC_OFFSET)" C_RESET "\n");
+    // 5. Hardware RDTSC / RDTSCP Stealth + Full Bare-Metal Cloak (CPUID, #UD VMMCALL, HV RAM hide)
+    uint64_t out_oh = 0;
+    fx_hv_set_stealth_flags(FX_STEALTH_ALL, 0ull, &out_oh);
+    printf("   " C_CHROME_LO "[STEALTH ] Bare-Metal Cloak (TSC + CPUID + #UD + HV RAM) -> " C_BOLD C_SPECULAR "ACTIVE" C_RESET "\n");
 
     printf("   " C_BOLD C_CHROME_HI "[TIER III COMPLETE] Deep Ring -1 Phantom Cloak active across all 16 cores." C_RESET "\n");
 }
@@ -883,12 +884,12 @@ static void restore_original_identity(void) {
         }
         g_tracked_shadow_count = 0;
 
-        // 2. Clear all CPUID rules, MSR traps, Port traps, and TSC stealth
+        // 2. Clear all CPUID rules, MSR traps, Port traps, and Stealth Cloak
         fx_hv_cpuid_clear_all();
         fx_hv_msr_clear_spoof(0xC0011029u);
         fx_hv_port_clear_spoof(0x0080u);
-        fx_hv_set_stealth_tsc(0);
-        printf("   " C_CHROME_LO "[RING -1 ] Cleared all CPUID rules, MSRPM traps, IOPM traps & TSC offset." C_RESET "\n");
+        fx_hv_set_stealth_flags(0u, 0ull, NULL);
+        printf("   " C_CHROME_LO "[RING -1 ] Cleared all CPUID rules, MSRPM traps, IOPM traps & Stealth Cloak." C_RESET "\n");
     }
 
 #if defined(_WIN32)
